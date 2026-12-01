@@ -1482,11 +1482,18 @@ module.exports = {
         try {
           // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
           // 加浏览器认证。缺了它，下面每个路由都能被任意网页跨站调用。
-          const rejection = ctx.connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection)
-            res.end()
-            return
+          //
+          // 兼容性：DSH v0.2.2-rc.2 的 connection-page-peer 迁移删除了
+          // ctx.connection.requestRejection（见 DSH 升级指南同路径 guide.md）。
+          // 新版由 webServer 路由自身的 auth 完成 Host/Origin 检查与浏览器认证，
+          // 因此这里只在旧版存在该方法时才调用；否则直接放行给宿主。
+          if (typeof ctx.connection?.requestRejection === 'function') {
+            const rejection = ctx.connection.requestRejection(req)
+            if (rejection !== undefined) {
+              res.writeHead(rejection)
+              res.end()
+              return
+            }
           }
           const url = new URL(req.url || '/', 'http://dsh.local')
           const apiPath = url.pathname.replace(/\/+$/, '')
