@@ -1494,6 +1494,21 @@ module.exports = {
               res.end()
               return
             }
+          } else if (typeof ctx.connection?.admit === 'function') {
+            // 新版 DSH：requestRejection 已被删除，且 webServer 的 auth: 'required'
+            // 只保证「有活跃 Peer」，不保证是 owner —— 非 owner 的 Peer 同样能进来。
+            // 这里自己 admit 一次，并要求 principal 为 owner，否则 403。
+            const admission = ctx.connection.admit(req)
+            if (admission.rejection !== undefined) {
+              res.writeHead(admission.rejection)
+              res.end()
+              return
+            }
+            if (admission.peer?.principal?.kind !== 'owner') {
+              res.writeHead(403)
+              res.end()
+              return
+            }
           }
           const url = new URL(req.url || '/', 'http://dsh.local')
           const apiPath = url.pathname.replace(/\/+$/, '')
