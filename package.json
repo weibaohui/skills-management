@@ -38,7 +38,7 @@
   ],
   "scripts": {
     "check": "node --check src/index.js && node --check client/index.js",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/skills.test.mjs test/ui.test.mjs",
     "build:client": "node scripts/build-client.mjs",
     "prepublishOnly": "npm run build:client && npm run check && npm test"
   },
