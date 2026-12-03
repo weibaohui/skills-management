@@ -43,7 +43,7 @@
     "prepublishOnly": "npm run build:client && npm run check && npm test"
   },
   "dependencies": {
-    "@weibaohui/dsh-plugin-kit": "^0.2.0",
+    "@weibaohui/dsh-plugin-kit": "^0.5.1",
     "js-tiktoken": "^1.0.21",
     "yaml": "^2.9.0"
   },
