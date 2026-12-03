@@ -38,12 +38,12 @@
   ],
   "scripts": {
     "check": "node --check src/index.js && node --check client/index.js",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/skills.test.mjs test/ui.test.mjs",
     "build:client": "node scripts/build-client.mjs",
     "prepublishOnly": "npm run build:client && npm run check && npm test"
   },
   "dependencies": {
-    "@weibaohui/dsh-plugin-kit": "^0.2.0",
+    "@weibaohui/dsh-plugin-kit": "^0.5.1",
     "js-tiktoken": "^1.0.21",
     "yaml": "^2.9.0"
   },
