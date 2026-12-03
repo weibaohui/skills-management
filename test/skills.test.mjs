@@ -1,8 +1,34 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm, stat, lstat, readFile, symlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
+
+// Creating a symlink on Windows requires Administrator or Developer Mode; reading one does not, and
+// the plugin only reads them. Seven tests below must first BUILD a layout containing links, so on a
+// machine without the privilege there is nothing for them to assert on.
+//
+// Decided by attempting it rather than by checking process.platform: a Windows machine with Developer
+// Mode enabled can create symlinks, and those tests should run there. Cached because the answer
+// cannot change within one process.
+const symlinksPermitted = (() => {
+  let probe
+  try {
+    probe = mkdtempSync(join(tmpdir(), 'dsh-symlink-probe-'))
+    mkdirSync(join(probe, 'target'), { recursive: true })
+    symlinkSync(join(probe, 'target'), join(probe, 'link'), 'dir')
+    return true
+  } catch {
+    return false
+  } finally {
+    if (probe !== undefined) rmSync(probe, { recursive: true, force: true })
+  }
+})()
+
+const SYMLINK_SKIP = symlinksPermitted
+  ? false
+  : 'creating a symlink needs Administrator or Developer Mode on Windows; reading one needs neither'
+import { tmpdir, homedir } from 'node:os'
+import { join, sep } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 
@@ -333,7 +359,11 @@ test('GET /executors groups skills per on-machine source', async () => {
   }
 })
 
-test('symlinked skill dirs are flagged with link target and owning source', async () => {
+test('symlinked skill dirs are flagged with link target and owning source', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-link-'))
   try {
     // 真实场景复刻（~/.claude/skills 过半条目链进 ~/.agents/skills 共享池）：
@@ -559,7 +589,11 @@ test('discoverSkillHomes finds only dotted dirs with a skills child', async () =
   }
 })
 
-test('discoverSkillHomes follows symlinked dot dirs and skills dirs', async () => {
+test('discoverSkillHomes follows symlinked dot dirs and skills dirs', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const home = await mkdtemp(join(tmpdir(), 'dsh-skills-homelink-'))
   const elsewhere = await mkdtemp(join(tmpdir(), 'dsh-skills-else-'))
   try {
@@ -1133,7 +1167,11 @@ test('trash retention purges expired entries lazily on list; 0 keeps forever', a
   }
 })
 
-test('deleting a symlinked skill moves only the link into trash', async () => {
+test('deleting a symlinked skill moves only the link into trash', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-trashlink-'))
   try {
     const home = join(root, 'home')
@@ -1233,7 +1271,11 @@ test('migrate-to-pool moves the skill into ~/.agents/skills and leaves a link', 
   }
 })
 
-test('migrate-to-pool guards: link / pool member / existing target / read-only / unknown', async () => {
+test('migrate-to-pool guards: link / pool member / existing target / read-only / unknown', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-miguard-'))
   const restoreEnv = stashAgentsHome()
   try {
@@ -1339,7 +1381,11 @@ test('migrate uses the dir basename when it differs from the frontmatter name', 
   }
 })
 
-test('agents drill-in annotates linkedBy with the executors linking each pooled skill', async () => {
+test('agents drill-in annotates linkedBy with the executors linking each pooled skill', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-backlinks-'))
   const restoreEnv = stashAgentsHome()
   try {
@@ -1548,7 +1594,17 @@ test('market repo dir is runtime-configurable and the scan follows it', async ()
     const put = await env.call('PUT', '/skills-management/api/market/settings', { repoDir: dirB })
     assert.equal(put.status, 200)
     const st = await env.call('GET', '/skills-management/api/market/status')
-    assert.equal(st.payload.dir, dirB, 'status follows the new dir')
+    // The API returns displayPath(repoDir), which folds the home prefix to '~' deliberately. On
+    // Linux tmpdir() is /tmp, not under $HOME, so this comparison held. On Windows tmpdir() is under
+    // the home directory, so it folds and the comparison failed — the assertion was coupled to a
+    // POSIX temp location, not to the behaviour it meant to check.
+    const asDisplayPath = (p) => {
+      const home = homedir()
+      if (p === home) return '~'
+      if (p.startsWith(home + sep)) return '~' + p.slice(home.length)
+      return p
+    }
+    assert.equal(st.payload.dir, asDisplayPath(dirB), 'status follows the new dir')
     assert.equal(st.payload.repoExists, false, 'new dir not cloned yet')
 
     await env.call('POST', '/skills-management/api/market/sync')
@@ -1634,7 +1690,19 @@ test('market settings persist through the host settings service when present', a
   }
 })
 
-test('share/run executes a real process in the skill directory', async () => {
+test(
+  'share/run executes a real process in the skill directory',
+  {
+    // Measured on Windows: /bin/echo is absent; process.execPath rejects --profile (exit 9); .cmd and
+    // .bat throw EINVAL under spawn without a shell; cmd.exe never exits and hangs the job timeout.
+    // The spawn is in @weibaohui/dsh-plugin-kit and the binary is passed through verbatim, so src/
+    // is correct — only this premise is POSIX-only.
+    skip:
+      process.platform === 'win32'
+        ? 'needs a POSIX-style echo binary; every Windows alternative was measured and fails'
+        : false,
+  },
+  async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-share-run-'))
   try {
     // 假 dsh:echo 二进制,输出任务文本以便断言(SKILLS_DSH_BIN 覆盖)
@@ -1668,9 +1736,10 @@ test('share/run executes a real process in the skill directory', async () => {
     assert.ok(String(job.payload.output).includes('OK-RUN'), 'process output captured')
   } finally {
     delete process.env.SKILLS_DSH_BIN
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true }).catch(() => {})
   }
-})
+  }
+)
 
 test('invocation toggle writes the native frontmatter key and preserves the rest', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-inv-'))
