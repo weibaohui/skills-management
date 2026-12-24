@@ -10,23 +10,32 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
 // Decided by attempting it rather than by checking process.platform: a Windows machine with Developer
 // Mode enabled can create symlinks, and those tests should run there. Cached because the answer
 // cannot change within one process.
-const symlinksPermitted = (() => {
+//
+// Only EACCES/EPERM from the symlink call itself means "this host cannot create links" (the Windows
+// privilege case). Any other failure — ENOTSUP, EROFS, an unusable tmpdir, ... — must not silently
+// skip seven tests: leave SYMLINK_SKIP false so they run and surface the real error. Never throw at
+// module top level, or the whole file would fail to load.
+const symlinkProbe = (() => {
   let probe
   try {
     probe = mkdtempSync(join(tmpdir(), 'dsh-symlink-probe-'))
     mkdirSync(join(probe, 'target'), { recursive: true })
     symlinkSync(join(probe, 'target'), join(probe, 'link'), 'dir')
-    return true
-  } catch {
-    return false
+    return { permitted: true }
+  } catch (error) {
+    const code = error && error.code
+    const permission = error && error.syscall === 'symlink' && (code === 'EACCES' || code === 'EPERM')
+    return { permitted: false, code, permission }
   } finally {
-    if (probe !== undefined) rmSync(probe, { recursive: true, force: true })
+    if (probe !== undefined) {
+      try { rmSync(probe, { recursive: true, force: true }) } catch { /* cleanup must not break module load */ }
+    }
   }
 })()
 
-const SYMLINK_SKIP = symlinksPermitted
-  ? false
-  : 'creating a symlink needs Administrator or Developer Mode on Windows; reading one needs neither'
+const SYMLINK_SKIP = symlinkProbe.permission
+  ? `creating a symlink needs Administrator or Developer Mode on Windows (${symlinkProbe.code}); reading one needs neither`
+  : false
 import { tmpdir, homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import { EventEmitter } from 'node:events'
