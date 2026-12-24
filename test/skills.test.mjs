@@ -38,8 +38,9 @@ const { extractFrontmatter, parseSkillMd, invocationPolicy, installDirName, EXEC
 
 // ── HTTP handler harness ────────────────────────────────────────────────
 
-function setupPlugin(config, rejection) {
+function setupPlugin(config, rejection, options = {}) {
   let handler
+  let route
   let registered
   let invalidations = 0
   const ctx = {
@@ -48,9 +49,10 @@ function setupPlugin(config, rejection) {
         registered = create({ signal: new AbortController().signal, invalidate: () => { invalidations += 1 } })
       },
     },
-    webServer: { register: (route) => { handler = route.handler } },
-    // 信任栅栏：默认放行（undefined）；用例传入 401/403 即可验证拒绝路径
-    connection: { requestRejection: () => rejection },
+    webServer: { register: (r) => { route = r; handler = r.handler } },
+    // 信任栅栏：默认模拟旧版宿主（requestRejection 放行/拒绝）；用例可传
+    // options.connection 模拟新版宿主（无 requestRejection，靠 peer 参数）。
+    connection: options.connection ?? { requestRejection: () => rejection },
     effect: (fn) => fn(),
     logger: { warn: () => {} },
   }
@@ -62,7 +64,7 @@ function setupPlugin(config, rejection) {
     autoDiscoverExecutors: false,
     ...config,
   })
-  const call = async (method, url, body) => {
+  const call = async (method, url, body, peer = options.peer) => {
     const req = new EventEmitter()
     req.method = method
     req.url = url
@@ -76,7 +78,7 @@ function setupPlugin(config, rejection) {
       // 30ms:让路由里先于 readJsonBody 的 await(状态文件读取)先行完成,事件再发射
       setTimeout(() => { req.emit('data', Buffer.from(JSON.stringify(body))); req.emit('end') }, 30)
     }
-    await handler(req, res)
+    await handler(req, res, peer)
     return { status: chunks.status, payload: chunks.body ? JSON.parse(chunks.body) : undefined }
   }
   // Streaming variant for routes that pipe bytes (file preview)
@@ -91,9 +93,9 @@ function setupPlugin(config, rejection) {
     res.writeHead = (status) => { out.status = status }
     res.write = (chunk) => { parts.push(Buffer.from(chunk)) }
     res.end = (chunk) => { if (chunk !== undefined) parts.push(Buffer.from(chunk)); fulfil({ status: out.status, body: Buffer.concat(parts).toString('utf8') }) }
-    Promise.resolve(handler(req, res)).catch(reject)
+    Promise.resolve(handler(req, res, options.peer)).catch(reject)
   })
-  return { call, callRaw, registered, getInvalidations: () => invalidations }
+  return { call, callRaw, registered, getInvalidations: () => invalidations, route }
 }
 
 async function writeSkill(base, rel, meta) {
@@ -116,14 +118,51 @@ test('plugin exports the host-plane contract', () => {
   assert.deepEqual(plugin.inject, ['skills', 'webServer', 'settings', 'agents', 'agentDefaultModel', 'sessions', 'connection'])
 })
 
-test('every route sits behind the connection trust fence', async () => {
+test('every route sits behind the connection trust fence (legacy host)', async () => {
   const env = setupPlugin({}, 401)
+  assert.equal(env.route.auth, 'required', 'route declares auth: required for new hosts')
   const listing = await env.call('GET', '/skills-management/api')
   assert.equal(listing.status, 401, 'an unauthenticated listing is refused before any market scan')
+  assert.deepEqual(listing.payload, { error: 'unauthorized' }, 'rejection is readable JSON')
   const settings = await env.call('GET', '/skills-management/api/executor-settings')
   assert.equal(settings.status, 401, 'an unauthenticated settings read is refused')
+  assert.deepEqual(settings.payload, { error: 'unauthorized' })
   const run = await env.call('POST', '/skills-management/api/share/run', { prompt: 'x', dir: '/' })
   assert.equal(run.status, 401, 'share/run never reaches the agent executor unauthenticated')
+  assert.deepEqual(run.payload, { error: 'unauthorized' })
+})
+
+test('legacy requestRejection 403 surfaces as JSON forbidden', async () => {
+  const env = setupPlugin({}, 403)
+  const res = await env.call('GET', '/skills-management/api/market/status')
+  assert.equal(res.status, 403)
+  assert.deepEqual(res.payload, { error: 'forbidden' })
+})
+
+test('new host: owner Peer passes without calling connection.admit', async () => {
+  let admitCalls = 0
+  const env = setupPlugin({}, undefined, {
+    // 新版 DSH 没有 requestRejection；若实现退回复调 admit，会触发 Cordis 注入错误
+    connection: { admit: () => { admitCalls += 1; throw new Error('admit must not be called') } },
+    peer: { principal: { kind: 'owner' } },
+  })
+  assert.equal(env.route.auth, 'required')
+  const res = await env.call('GET', '/skills-management/api/executor-settings')
+  assert.equal(res.status, 200)
+  assert.equal(admitCalls, 0, 'route must use the host-provided Peer, not admit()')
+})
+
+test('new host: non-owner or missing Peer is rejected with 403 JSON before any mutation', async () => {
+  const connection = { admit: () => { throw new Error('admit must not be called') } }
+  const nonOwner = setupPlugin({}, undefined, { connection, peer: { principal: { kind: 'shared-viewer' } } })
+  const put = await nonOwner.call('PUT', '/skills-management/api/invocation', { name: 'demo', modelInvocable: false })
+  assert.equal(put.status, 403, 'non-owner cannot reach mutating routes')
+  assert.deepEqual(put.payload, { error: 'forbidden' })
+
+  const anonymous = setupPlugin({}, undefined, { connection })
+  const list = await anonymous.call('GET', '/skills-management/api')
+  assert.equal(list.status, 403, 'missing Peer fails closed')
+  assert.deepEqual(list.payload, { error: 'forbidden' })
 })
 
 test('extractFrontmatter requires standalone delimiters', () => {
