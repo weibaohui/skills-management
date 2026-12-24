@@ -1,8 +1,43 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm, stat, lstat, readFile, symlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
+
+// Creating a symlink on Windows requires Administrator or Developer Mode; reading one does not, and
+// the plugin only reads them. Seven tests below must first BUILD a layout containing links, so on a
+// machine without the privilege there is nothing for them to assert on.
+//
+// Decided by attempting it rather than by checking process.platform: a Windows machine with Developer
+// Mode enabled can create symlinks, and those tests should run there. Cached because the answer
+// cannot change within one process.
+//
+// Only EACCES/EPERM from the symlink call itself means "this host cannot create links" (the Windows
+// privilege case). Any other failure — ENOTSUP, EROFS, an unusable tmpdir, ... — must not silently
+// skip seven tests: leave SYMLINK_SKIP false so they run and surface the real error. Never throw at
+// module top level, or the whole file would fail to load.
+const symlinkProbe = (() => {
+  let probe
+  try {
+    probe = mkdtempSync(join(tmpdir(), 'dsh-symlink-probe-'))
+    mkdirSync(join(probe, 'target'), { recursive: true })
+    symlinkSync(join(probe, 'target'), join(probe, 'link'), 'dir')
+    return { permitted: true }
+  } catch (error) {
+    const code = error && error.code
+    const permission = error && error.syscall === 'symlink' && (code === 'EACCES' || code === 'EPERM')
+    return { permitted: false, code, permission }
+  } finally {
+    if (probe !== undefined) {
+      try { rmSync(probe, { recursive: true, force: true }) } catch { /* cleanup must not break module load */ }
+    }
+  }
+})()
+
+const SYMLINK_SKIP = symlinkProbe.permission
+  ? `creating a symlink needs Administrator or Developer Mode on Windows (${symlinkProbe.code}); reading one needs neither`
+  : false
+import { tmpdir, homedir } from 'node:os'
+import { join, sep } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 
@@ -12,8 +47,9 @@ const { extractFrontmatter, parseSkillMd, invocationPolicy, installDirName, EXEC
 
 // ── HTTP handler harness ────────────────────────────────────────────────
 
-function setupPlugin(config, rejection) {
+function setupPlugin(config, rejection, options = {}) {
   let handler
+  let route
   let registered
   let invalidations = 0
   const ctx = {
@@ -22,9 +58,10 @@ function setupPlugin(config, rejection) {
         registered = create({ signal: new AbortController().signal, invalidate: () => { invalidations += 1 } })
       },
     },
-    webServer: { register: (route) => { handler = route.handler } },
-    // 信任栅栏：默认放行（undefined）；用例传入 401/403 即可验证拒绝路径
-    connection: { requestRejection: () => rejection },
+    webServer: { register: (r) => { route = r; handler = r.handler } },
+    // 信任栅栏：默认模拟旧版宿主（requestRejection 放行/拒绝）；用例可传
+    // options.connection 模拟新版宿主（无 requestRejection，靠 peer 参数）。
+    connection: options.connection ?? { requestRejection: () => rejection },
     effect: (fn) => fn(),
     logger: { warn: () => {} },
   }
@@ -36,7 +73,7 @@ function setupPlugin(config, rejection) {
     autoDiscoverExecutors: false,
     ...config,
   })
-  const call = async (method, url, body) => {
+  const call = async (method, url, body, peer = options.peer) => {
     const req = new EventEmitter()
     req.method = method
     req.url = url
@@ -50,7 +87,7 @@ function setupPlugin(config, rejection) {
       // 30ms:让路由里先于 readJsonBody 的 await(状态文件读取)先行完成,事件再发射
       setTimeout(() => { req.emit('data', Buffer.from(JSON.stringify(body))); req.emit('end') }, 30)
     }
-    await handler(req, res)
+    await handler(req, res, peer)
     return { status: chunks.status, payload: chunks.body ? JSON.parse(chunks.body) : undefined }
   }
   // Streaming variant for routes that pipe bytes (file preview)
@@ -65,9 +102,9 @@ function setupPlugin(config, rejection) {
     res.writeHead = (status) => { out.status = status }
     res.write = (chunk) => { parts.push(Buffer.from(chunk)) }
     res.end = (chunk) => { if (chunk !== undefined) parts.push(Buffer.from(chunk)); fulfil({ status: out.status, body: Buffer.concat(parts).toString('utf8') }) }
-    Promise.resolve(handler(req, res)).catch(reject)
+    Promise.resolve(handler(req, res, options.peer)).catch(reject)
   })
-  return { call, callRaw, registered, getInvalidations: () => invalidations }
+  return { call, callRaw, registered, getInvalidations: () => invalidations, route }
 }
 
 async function writeSkill(base, rel, meta) {
@@ -90,14 +127,51 @@ test('plugin exports the host-plane contract', () => {
   assert.deepEqual(plugin.inject, ['skills', 'webServer', 'settings', 'agents', 'agentDefaultModel', 'sessions', 'connection'])
 })
 
-test('every route sits behind the connection trust fence', async () => {
+test('every route sits behind the connection trust fence (legacy host)', async () => {
   const env = setupPlugin({}, 401)
+  assert.equal(env.route.auth, 'required', 'route declares auth: required for new hosts')
   const listing = await env.call('GET', '/skills-management/api')
   assert.equal(listing.status, 401, 'an unauthenticated listing is refused before any market scan')
+  assert.deepEqual(listing.payload, { error: 'unauthorized' }, 'rejection is readable JSON')
   const settings = await env.call('GET', '/skills-management/api/executor-settings')
   assert.equal(settings.status, 401, 'an unauthenticated settings read is refused')
+  assert.deepEqual(settings.payload, { error: 'unauthorized' })
   const run = await env.call('POST', '/skills-management/api/share/run', { prompt: 'x', dir: '/' })
   assert.equal(run.status, 401, 'share/run never reaches the agent executor unauthenticated')
+  assert.deepEqual(run.payload, { error: 'unauthorized' })
+})
+
+test('legacy requestRejection 403 surfaces as JSON forbidden', async () => {
+  const env = setupPlugin({}, 403)
+  const res = await env.call('GET', '/skills-management/api/market/status')
+  assert.equal(res.status, 403)
+  assert.deepEqual(res.payload, { error: 'forbidden' })
+})
+
+test('new host: owner Peer passes without calling connection.admit', async () => {
+  let admitCalls = 0
+  const env = setupPlugin({}, undefined, {
+    // 新版 DSH 没有 requestRejection；若实现退回复调 admit，会触发 Cordis 注入错误
+    connection: { admit: () => { admitCalls += 1; throw new Error('admit must not be called') } },
+    peer: { principal: { kind: 'owner' } },
+  })
+  assert.equal(env.route.auth, 'required')
+  const res = await env.call('GET', '/skills-management/api/executor-settings')
+  assert.equal(res.status, 200)
+  assert.equal(admitCalls, 0, 'route must use the host-provided Peer, not admit()')
+})
+
+test('new host: non-owner or missing Peer is rejected with 403 JSON before any mutation', async () => {
+  const connection = { admit: () => { throw new Error('admit must not be called') } }
+  const nonOwner = setupPlugin({}, undefined, { connection, peer: { principal: { kind: 'shared-viewer' } } })
+  const put = await nonOwner.call('PUT', '/skills-management/api/invocation', { name: 'demo', modelInvocable: false })
+  assert.equal(put.status, 403, 'non-owner cannot reach mutating routes')
+  assert.deepEqual(put.payload, { error: 'forbidden' })
+
+  const anonymous = setupPlugin({}, undefined, { connection })
+  const list = await anonymous.call('GET', '/skills-management/api')
+  assert.equal(list.status, 403, 'missing Peer fails closed')
+  assert.deepEqual(list.payload, { error: 'forbidden' })
 })
 
 test('extractFrontmatter requires standalone delimiters', () => {
@@ -333,7 +407,11 @@ test('GET /executors groups skills per on-machine source', async () => {
   }
 })
 
-test('symlinked skill dirs are flagged with link target and owning source', async () => {
+test('symlinked skill dirs are flagged with link target and owning source', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-link-'))
   try {
     // 真实场景复刻（~/.claude/skills 过半条目链进 ~/.agents/skills 共享池）：
@@ -559,7 +637,11 @@ test('discoverSkillHomes finds only dotted dirs with a skills child', async () =
   }
 })
 
-test('discoverSkillHomes follows symlinked dot dirs and skills dirs', async () => {
+test('discoverSkillHomes follows symlinked dot dirs and skills dirs', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const home = await mkdtemp(join(tmpdir(), 'dsh-skills-homelink-'))
   const elsewhere = await mkdtemp(join(tmpdir(), 'dsh-skills-else-'))
   try {
@@ -1133,7 +1215,11 @@ test('trash retention purges expired entries lazily on list; 0 keeps forever', a
   }
 })
 
-test('deleting a symlinked skill moves only the link into trash', async () => {
+test('deleting a symlinked skill moves only the link into trash', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-trashlink-'))
   try {
     const home = join(root, 'home')
@@ -1233,7 +1319,11 @@ test('migrate-to-pool moves the skill into ~/.agents/skills and leaves a link', 
   }
 })
 
-test('migrate-to-pool guards: link / pool member / existing target / read-only / unknown', async () => {
+test('migrate-to-pool guards: link / pool member / existing target / read-only / unknown', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-miguard-'))
   const restoreEnv = stashAgentsHome()
   try {
@@ -1339,7 +1429,11 @@ test('migrate uses the dir basename when it differs from the frontmatter name', 
   }
 })
 
-test('agents drill-in annotates linkedBy with the executors linking each pooled skill', async () => {
+test('agents drill-in annotates linkedBy with the executors linking each pooled skill', async (t) => {
+  if (SYMLINK_SKIP) {
+    t.skip(SYMLINK_SKIP)
+    return
+  }
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-backlinks-'))
   const restoreEnv = stashAgentsHome()
   try {
@@ -1548,7 +1642,17 @@ test('market repo dir is runtime-configurable and the scan follows it', async ()
     const put = await env.call('PUT', '/skills-management/api/market/settings', { repoDir: dirB })
     assert.equal(put.status, 200)
     const st = await env.call('GET', '/skills-management/api/market/status')
-    assert.equal(st.payload.dir, dirB, 'status follows the new dir')
+    // The API returns displayPath(repoDir), which folds the home prefix to '~' deliberately. On
+    // Linux tmpdir() is /tmp, not under $HOME, so this comparison held. On Windows tmpdir() is under
+    // the home directory, so it folds and the comparison failed — the assertion was coupled to a
+    // POSIX temp location, not to the behaviour it meant to check.
+    const asDisplayPath = (p) => {
+      const home = homedir()
+      if (p === home) return '~'
+      if (p.startsWith(home + sep)) return '~' + p.slice(home.length)
+      return p
+    }
+    assert.equal(st.payload.dir, asDisplayPath(dirB), 'status follows the new dir')
     assert.equal(st.payload.repoExists, false, 'new dir not cloned yet')
 
     await env.call('POST', '/skills-management/api/market/sync')
@@ -1634,7 +1738,19 @@ test('market settings persist through the host settings service when present', a
   }
 })
 
-test('share/run executes a real process in the skill directory', async () => {
+test(
+  'share/run executes a real process in the skill directory',
+  {
+    // Measured on Windows: /bin/echo is absent; process.execPath rejects --profile (exit 9); .cmd and
+    // .bat throw EINVAL under spawn without a shell; cmd.exe never exits and hangs the job timeout.
+    // The spawn is in @weibaohui/dsh-plugin-kit and the binary is passed through verbatim, so src/
+    // is correct — only this premise is POSIX-only.
+    skip:
+      process.platform === 'win32'
+        ? 'needs a POSIX-style echo binary; every Windows alternative was measured and fails'
+        : false,
+  },
+  async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-share-run-'))
   try {
     // 假 dsh:echo 二进制,输出任务文本以便断言(SKILLS_DSH_BIN 覆盖)
@@ -1668,9 +1784,10 @@ test('share/run executes a real process in the skill directory', async () => {
     assert.ok(String(job.payload.output).includes('OK-RUN'), 'process output captured')
   } finally {
     delete process.env.SKILLS_DSH_BIN
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true }).catch(() => {})
   }
-})
+  }
+)
 
 test('invocation toggle writes the native frontmatter key and preserves the rest', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-skills-inv-'))

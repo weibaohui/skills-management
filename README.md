@@ -48,7 +48,8 @@ dsh plugin --profile web add @weibaohui/skills-management -w
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
-| 0.9.0 | 0.2.0-rc.2 | 当前版本；详情弹窗一键「迁至共享池」（移入 `~/.agents/skills` 并在原位留链接，Windows 建 junction）；池技能卡片反向链接可视化（「链接 n 个」+ 来源头像排，点击弹出列表可多选批量删链接）；安装改为选择器（DSH 默认勾选、可勾选更多执行器、记住上次选择）；执行器数据合并刷新 + 定点失效；Avatar 渲染容错（版本错配不再白屏） |
+| 0.9.4 | 0.2.2-rc.5 / 0.3.0-rc.4 / 0.3.0-rc.5 | 当前版本（2026-12-24 实测）：修复 DSH >= 0.2.3（含 0.3.0-rc.x）上 `/skills-management/api` 全部路由返回 400 —— 旧版保留 `requestRejection` 信任栅栏，新版显式声明 `auth: 'required'` 并用宿主传入的 `peer` 校验 owner，拒绝统一返回 JSON；补充 MIT LICENSE 与跨平台测试 CI。实测三版本（带 Cookie）：`GET /skills-management/api`、`/market/status`、`/executor-settings`、`/trash` 返回 200；0.3.0-rc.5 另验证 `PUT /invocation`、`PUT /market/settings`、`POST /market/sync` 返回 200；`POST /install` 成功返回 201、`POST /share/run` 成功返回 202（接口契约，单测覆盖）；无 Cookie 401、错误 Host/Origin 403；`npm test` 全通过（macOS / Node 24） |
+| 0.9.0 | 0.2.0-rc.2 | 详情弹窗一键「迁至共享池」（移入 `~/.agents/skills` 并在原位留链接，Windows 建 junction）；池技能卡片反向链接可视化（「链接 n 个」+ 来源头像排，点击弹出列表可多选批量删链接）；安装改为选择器（DSH 默认勾选、可勾选更多执行器、记住上次选择）；执行器数据合并刷新 + 定点失效；Avatar 渲染容错（版本错配不再白屏） |
 | 0.8.0 | 0.1.7-rc.2 | 新增回收站：删除的技能移入 `~/.dsh/skills-management/trash/` 暂存（默认保留 30 天），可恢复原位置/彻底删除/清空；删除行为由永久删除改为暂存；软链技能移动链接本身 |
 | 0.7.0 | 0.1.7-rc.2 | 执行器来源改为约定式自动发现：遵循 `~/.xxx/skills` 约定的目录零配置接入（Windows 为 `%USERPROFILE%\.xxx\skills`），key/显示名由目录名派生（`claudecode`→`claude`、`mobilecoder`→`mobile-coder`，按旧 key 存的停用/覆盖需重设一次）；内置清单只留 dsh/mimo/zhanlu；目录不存在即无行；自动来源可改目录、可停用 |
 | 0.6.8 | 0.1.7-rc.2 | 修复详情弹窗白屏：0.1.7-rc.2 web 前端的 `MarkdownText` 将 `labels` 变为必填，未传时渲染到首个代码围栏即抛 TypeError，宿主错误边界卸载整个 settings.section |

@@ -1478,14 +1478,31 @@ module.exports = {
     ctx.effect(() => ctx.webServer.register({
       kind: 'prefix',
       path: '/skills-management/api',
-      handler: async (req, res) => {
+      // 新版 DSH（>= 0.2.3，含 0.3.0-rc.x）的 WebRoute 支持 auth，默认即 'required'：
+      // 宿主完成 Host/Origin 检查与凭据认证，并把已认证 Peer 作为第三个参数传入。
+      // 旧版（<= 0.2.2-rc.x）的 WebRoute 没有 auth 字段，会忽略这一项，仍走下面的
+      // requestRejection 分支。
+      auth: 'required',
+      handler: async (req, res, peer) => {
         try {
-          // 与其它 host 路由一致的信任栅栏：connection 服务的 Host/Origin 检查
-          // 加浏览器认证。缺了它，下面每个路由都能被任意网页跨站调用。
-          const rejection = ctx.connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.writeHead(rejection)
-            res.end()
+          // 兼容两代宿主：
+          // - 旧版 DSH（<= 0.2.2-rc.x）：webServer 路由不自动鉴权，
+          //   ctx.connection.requestRejection 是唯一栅栏（Host/Origin + Cookie）。
+          // - 新版 DSH（>= 0.2.3，含 0.3.0-rc.x）：requestRejection 已删除，宿主按
+          //   路由 auth 完成认证并传入 peer；这里只需校验 principal 为 owner。
+          // 不要在新版改调 ctx.connection.admit(req)：该方法会经由 Cordis 上下文
+          // 代理访问 connection.authentication，插件未 inject 该内部服务时抛
+          // "cannot get property ... without inject"，再被外层 catch 变成 400。
+          if (typeof ctx.connection?.requestRejection === 'function') {
+            const rejection = ctx.connection.requestRejection(req)
+            if (rejection !== undefined) {
+              sendJson(res, rejection, { error: rejection === 403 ? 'forbidden' : rejection === 401 ? 'unauthorized' : 'unavailable' })
+              return
+            }
+          } else if (peer?.principal?.kind !== 'owner') {
+            // auth: 'required' 只保证「有活跃 Peer」，不保证是 owner；直接管理类
+            // 接口必须要求 owner（见 DSH connection-page-peer 升级指南）。
+            sendJson(res, 403, { error: 'forbidden' })
             return
           }
           const url = new URL(req.url || '/', 'http://dsh.local')
