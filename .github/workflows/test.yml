@@ -41,7 +41,9 @@ jobs:
           cache: npm
 
       - name: Install
-        run: npm ci || npm install --no-audit --no-fund
+        run: npm ci
 
-      - name: Test
-        run: npm test
+      - name: Check & test
+        run: |
+          npm run check
+          npm test
