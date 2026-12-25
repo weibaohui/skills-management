@@ -1184,6 +1184,35 @@ window.__ModuleLoader__.load({
       return r.json()
     }
 
+    // Executor catalog loader with in-flight dedupe. The catalog effects depend
+    // on `executors`, so EVERY row resolution re-runs them — without the pending
+    // set, each run re-fetched every row still lacking skills (including rows
+    // whose first fetch was still pending), compounding into hundreds of
+    // duplicate `GET /executors?executor=…` calls in the all-skills view.
+    function createExecutorCatalogLoader({ getJson: fetchOne, onRow }) {
+      const pending = new Set()
+      return (key) => {
+        if (!key || pending.has(key)) return false
+        pending.add(key)
+        fetchOne(key)
+          .then(d => { if (d && d.executor) onRow(d.executor) })
+          .catch(() => {})
+          .finally(() => pending.delete(key))
+        return true
+      }
+    }
+
+    // Replace one executor row in place; keeps array identity when the row is
+    // unknown or already identical, so a mismatched response can't churn state.
+    function mergeExecutorRow(rows, next) {
+      if (!Array.isArray(rows) || !next || !next.key) return rows
+      const idx = rows.findIndex(r => r.key === next.key)
+      if (idx === -1 || rows[idx] === next) return rows
+      const copy = rows.slice()
+      copy[idx] = next
+      return copy
+    }
+
     // ── Small building blocks ────────────────────────────────────────────────
 
     // 安装目标记忆（localStorage）：安装对话框下次打开时沿用上次的勾选
@@ -2161,27 +2190,33 @@ window.__ModuleLoader__.load({
         if (tab === 'market' && baseStale) reloadBase()
       }, [tab, baseStale])
 
-      // Load full lists for one executor on demand
+      // Load full lists for one executor on demand. In-flight dedupe is the
+      // request-storm guard: these effects depend on `executors`, so EVERY row
+      // resolution re-runs them — without the ref, each run re-fetches every row
+      // still lacking skills (including rows whose first fetch is still pending),
+      // which compounded into hundreds of duplicate /executors?executor=… calls
+      // when entering the flat all-skills view.
+      // Persist across renders: a loader rebuilt on every render would drop its
+      // pending set and lose the dedupe (the whole point of the guard).
+      const loaderRef = useRef(null)
+      if (loaderRef.current === null) {
+        loaderRef.current = createExecutorCatalogLoader({
+          getJson: key => getJson(API + '/executors?executor=' + encodeURIComponent(key)),
+          onRow: next => setExecutors(rows => mergeExecutorRow(rows, next)),
+        })
+      }
+      const loadExecutorCatalog = loaderRef.current
       useEffect(() => {
         if (filterExecutor === 'all') return
         const row = executors.find(x => x.key === filterExecutor)
         if (!row || Array.isArray(row.skills)) return
-        let alive = true
-        getJson(API + '/executors?executor=' + encodeURIComponent(filterExecutor))
-          .then(d => { if (alive) setExecutors(rows => rows.map(r => r.key === d.executor.key ? d.executor : r)) })
-          .catch(() => {})
-        return () => { alive = false }
+        loadExecutorCatalog(filterExecutor)
       }, [filterExecutor, executors])
 
       // Load all catalogs when entering the flat all-skills view
       useEffect(() => {
         if (!(tab === 'executors' && executorView === 'all')) return
-        const targets = executors.filter(x => x.dirExists && !Array.isArray(x.skills))
-        targets.forEach(row => {
-          getJson(API + '/executors?executor=' + encodeURIComponent(row.key))
-            .then(d => setExecutors(rows => rows.map(r => r.key === d.executor.key ? d.executor : r)))
-            .catch(() => {})
-        })
+        executors.filter(x => x.dirExists && !Array.isArray(x.skills)).forEach(row => loadExecutorCatalog(row.key))
       }, [tab, executorView, executors])
 
       const row = filterExecutor !== 'all' ? executors.find(x => x.key === filterExecutor) : null
@@ -2460,7 +2495,7 @@ window.__ModuleLoader__.load({
     module.exports = {
       name: CLIENT_NAME,
       inject: ['slots', 'locale'],
-      __internals: { NS, ZH, EN, matchSkill, formatSize, formatTime, usageText, markdownLabels, sortSkills, gradient, shortName, isInstalledRow, patchMarketInstalled, openTriggerSource, insertComposerText, insertViaInputActions, fetchSkillCandidates },
+      __internals: { NS, ZH, EN, matchSkill, formatSize, formatTime, usageText, markdownLabels, sortSkills, gradient, shortName, isInstalledRow, patchMarketInstalled, openTriggerSource, insertComposerText, insertViaInputActions, fetchSkillCandidates, createExecutorCatalogLoader, mergeExecutorRow },
       /** Test/host helper: mount a standalone page into any container. */
       __boot(container, opts = {}) {
         ensureStyles()

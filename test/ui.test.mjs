@@ -10,7 +10,7 @@ import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
 const plugin = require('../client/index.js')
-const { NS, ZH, EN, matchSkill, formatSize, insertComposerText, insertViaInputActions, fetchSkillCandidates } = plugin.__internals
+const { NS, ZH, EN, matchSkill, formatSize, insertComposerText, insertViaInputActions, fetchSkillCandidates, createExecutorCatalogLoader, mergeExecutorRow } = plugin.__internals
 
 test('client module declares slots + locale injects', () => {
   assert.equal(plugin.name, '@weibaohui/skills-management') // must equal the boot manifest id
@@ -435,4 +435,76 @@ test('composer chip is borderless and mounts the wrench icon (issue #15)', () =>
     'button mounts the wrench icon before the label')
   assert.ok(/pickSkill: '技能'/.test(src) && /pickSkill: 'Skill'/.test(src),
     'zh/en labels carry no ＋ prefix (the icon replaces it)')
+})
+
+test('executor catalog loads are in-flight deduped — the all-skills view cannot storm /executors', async () => {
+  // 回归：「浏览全部技能」在一个 13s 窗口里打出 587 次重复
+  // GET /executors?executor=…。目录 effect 依赖 `executors`，每解析一行就重跑、
+  // 把所有还没拿到 skills 的行（含在途请求）全部重拉。锁死：同一执行器
+  // 在途只发一次；结束后允许按需重拉（刷新路径），失败释放在途标记。
+  const calls = []
+  let releaseA
+  const fetchOne = (key) => {
+    calls.push(key)
+    if (key === 'a') return new Promise(resolve => { releaseA = () => resolve({ executor: { key: 'a', skills: [] } }) })
+    return Promise.resolve({ executor: { key, skills: [] } })
+  }
+  const rows = []
+  const load = createExecutorCatalogLoader({ getJson: fetchOne, onRow: next => rows.push(next) })
+
+  assert.equal(load('a'), true, 'first request goes out')
+  assert.equal(load('a'), false, 'same key while in flight is deduped')
+  assert.equal(load('a'), false)
+  assert.equal(load(''), false, 'empty key never fetches')
+  assert.equal(load(null), false)
+  assert.deepEqual(calls, ['a'], 'exactly one request for the pending key')
+
+  releaseA()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(rows, [{ key: 'a', skills: [] }], 'resolved row handed to onRow')
+  assert.equal(load('a'), true, 'after settle a NEW load goes out (explicit refresh path)')
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0], calls[1], 'refresh re-addresses the same executor once')
+
+  const loadFail = createExecutorCatalogLoader({
+    getJson: () => Promise.reject(new Error('HTTP 500')),
+    onRow: () => { throw new Error('never') },
+  })
+  assert.equal(loadFail('x'), true)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(loadFail('x'), true, 'a failed load releases the in-flight marker (bounded retry via effect)')
+})
+
+test('mergeExecutorRow patches one row in place without identity churn', () => {
+  const rows = [{ key: 'a', skills: [1] }, { key: 'b', skills: [2] }]
+  const next = { key: 'b', skills: [2, 3] }
+  const merged = mergeExecutorRow(rows, next)
+  assert.equal(merged[1], next, 'matched row replaced')
+  assert.equal(merged[0], rows[0], 'other rows untouched')
+  assert.notEqual(merged, rows, 'a real merge returns a new array (React sees the change)')
+  assert.equal(mergeExecutorRow(rows, { key: 'zzz' }), rows, 'unknown row keeps identity')
+  assert.equal(mergeExecutorRow(rows, rows[0]), rows, 'identical row keeps identity (no re-render loop)')
+  assert.equal(mergeExecutorRow(rows, null), rows)
+  assert.equal(mergeExecutorRow(null, next), null)
+  assert.equal(mergeExecutorRow(rows, {}), rows, 'keyless response keeps identity')
+})
+
+test('catalog effects fetch only through the deduped loader', () => {
+  // 源码形状锁死：目录拉取只能走 createExecutorCatalogLoader（在途去重），
+  // effect 里不允许再出现裸 getJson(API + '/executors?executor=…')。
+  const src = readFileSync(new URL('../client/index.js', import.meta.url), 'utf8')
+  assert.ok(src.includes('loaderRef.current = createExecutorCatalogLoader('),
+    'the page builds one deduped loader')
+  assert.ok(/loadExecutorCatalog\(filterExecutor\)/.test(src), 'drill-in goes through the loader')
+  assert.ok(/forEach\(row => loadExecutorCatalog\(row\.key\)\)/.test(src), 'all-skills view goes through the loader')
+  assert.equal((src.match(/getJson\(API \+ '\/executors\?executor='/g) || []).length, 3,
+    'one deduped loader wiring + the two mutation-triggered onToggleVisible refreshes; no effect-internal fetches')
+  // 回归补强：loader 若每次 render 重建，pending 集合清空 → 去重失效。
+  // 必须经 useRef 持有，跨 render 复用同一个 loader 实例。
+  assert.ok(/const loaderRef = useRef\(null\)\s*\n\s*if \(loaderRef\.current === null\) \{\s*\n\s*loaderRef\.current = createExecutorCatalogLoader\(/.test(src),
+    'the loader instance is memoized in a ref across renders')
+  assert.ok(/const loadExecutorCatalog = loaderRef\.current/.test(src),
+    'effects call the memoized loader, never a per-render copy')
 })
